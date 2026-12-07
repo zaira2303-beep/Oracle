@@ -24,6 +24,7 @@ log = logging.getLogger("oracle")
 IMAGES_FOLDER = "images"
 USED_USERS_FILE = "used_users.json"
 USED_IMAGES_FILE = "used_images.json"
+USED_PREDICTIONS_FILE = "used_predictions.json"
 
 EMOJI_POOL = ["🔮", "✨", "🌟", "🎁", "🍀", "🪄", "💫", "🌠"]
 GREETING_EMOJI = EMOJI_POOL
@@ -130,6 +131,36 @@ def save_used_images(users):
         log.warning("Не удалось сохранить %s: %s", USED_IMAGES_FILE, e)
 
 
+def load_used_predictions():
+    """История выданных предсказаний: {"<user_id>": [индекс, ...]}."""
+    try:
+        with open(USED_PREDICTIONS_FILE, encoding="utf-8") as f:
+            data = json.load(f)
+    except FileNotFoundError:
+        return {}
+    except (OSError, ValueError) as e:
+        log.warning("Не удалось прочитать %s: %s", USED_PREDICTIONS_FILE, e)
+        return {}
+
+    if isinstance(data, dict):
+        return {
+            str(user_id): [int(index) for index in indexes if isinstance(index, int)]
+            for user_id, indexes in data.items()
+            if isinstance(indexes, list)
+        }
+
+    log.warning("Неизвестный формат %s, начинаю с пустой истории", USED_PREDICTIONS_FILE)
+    return {}
+
+
+def save_used_predictions(users):
+    try:
+        with open(USED_PREDICTIONS_FILE, "w", encoding="utf-8") as f:
+            json.dump(users, f, ensure_ascii=False, indent=2, sort_keys=True)
+    except OSError as e:
+        log.warning("Не удалось сохранить %s: %s", USED_PREDICTIONS_FILE, e)
+
+
 def daily_limit_disabled():
     """Временный флаг для теста: DISABLE_DAILY_LIMIT=1 снимает лимит «раз в сутки»."""
     return os.getenv("DISABLE_DAILY_LIMIT", "").strip().lower() in ("1", "true", "yes", "on")
@@ -186,6 +217,32 @@ def remember_image(images_history, user_id, image_path):
     save_used_images(images_history)
 
 
+def pick_prediction_for_user(predictions_history, user_id):
+    """Выбирает предсказание, которое этот пользователь ещё не получал.
+
+    Когда список заканчивается, история пользователя сбрасывается и круг
+    начинается заново.
+    """
+    total = len(PREDICTIONS)
+    if total == 0:
+        return 0
+
+    used = set(predictions_history.get(str(user_id), []))
+    available = [index for index in range(total) if index not in used]
+    if not available:
+        log.info("Пользователь %s получил все предсказания — начинаю новый круг", user_id)
+        available = list(range(total))
+
+    return random.choice(available)
+
+
+def remember_prediction_item(predictions_history, user_id, index):
+    used = set(predictions_history.get(str(user_id), []))
+    used.add(index)
+    predictions_history[str(user_id)] = sorted(used)
+    save_used_predictions(predictions_history)
+
+
 load_dotenv()
 
 BOT_TOKEN = clean_env_value(os.getenv("BOT_TOKEN"))
@@ -203,6 +260,7 @@ if BOT_TOKEN == "ВАШ_ТОКЕН_БОТА" or len(BOT_TOKEN) < 20:
 BOT_API_URL = build_api_url(os.getenv("BOT_API_URL"))
 used_users = load_used_users()
 used_images = load_used_images()
+used_predictions = load_used_predictions()
 
 router = Router(name="oracle")
 
@@ -230,7 +288,8 @@ def unpack_prediction(item):
 
 
 async def deliver_prediction(message: Message, user_id: str) -> None:
-    emoji, prediction_text = unpack_prediction(random.choice(PREDICTIONS))
+    prediction_index = pick_prediction_for_user(used_predictions, user_id)
+    emoji, prediction_text = unpack_prediction(PREDICTIONS[prediction_index])
 
     caption = f"{emoji} {prediction_text}"
     image_path = pick_image_for_user(used_images, user_id, IMAGES_FOLDER)
@@ -245,6 +304,7 @@ async def deliver_prediction(message: Message, user_id: str) -> None:
             log.warning("Не удалось отправить файл %s: %s", image_path, e)
             await message.answer(caption)
 
+    remember_prediction_item(used_predictions, user_id, prediction_index)
     remember_prediction(used_users, user_id)
 
 
@@ -300,13 +360,18 @@ async def first_contact(message: Message, state: FSMContext) -> None:
     user_id = message.from_user.user_id if message.from_user else message.chat.chat_id
     text = (message.text or "").strip()
 
-    if (
-        not has_prediction_today(used_users, user_id)
-        and text.isdigit()
-        and 1 <= int(text) <= 100
-    ):
-        log.info("Первое сообщение числом %s от %s — сразу выдаю предсказание", text, user_id)
-        await deliver_prediction(message, user_id)
+    if text.isdigit():
+        number = int(text)
+        if 1 <= number <= 100:
+            if not has_prediction_today(used_users, user_id):
+                log.info("Первое сообщение числом %s от %s — сразу выдаю предсказание", text, user_id)
+                await deliver_prediction(message, user_id)
+                return
+            await start_dialogue(message, state, user_id)
+            return
+
+        await state.set_state(PredictionStates.waiting_for_number)
+        await message.answer("🔮 Пожалуйста, введи число от 1 до 100.")
         return
 
     await start_dialogue(message, state, user_id)
