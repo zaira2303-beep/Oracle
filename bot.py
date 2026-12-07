@@ -169,7 +169,7 @@ def unpack_prediction(item):
 async def deliver_prediction(message: Message, user_id: str) -> None:
     emoji, prediction_text = unpack_prediction(random.choice(PREDICTIONS))
 
-    caption = f"{emoji} Твое предсказание: {prediction_text}"
+    caption = f"{emoji} {prediction_text}"
     image_path = get_random_image(IMAGES_FOLDER)
 
     if image_path is None:
