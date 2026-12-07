@@ -23,6 +23,7 @@ log = logging.getLogger("oracle")
 
 IMAGES_FOLDER = "images"
 USED_USERS_FILE = "used_users.json"
+USED_IMAGES_FILE = "used_images.json"
 
 EMOJI_POOL = ["🔮", "✨", "🌟", "🎁", "🍀", "🪄", "💫", "🌠"]
 GREETING_EMOJI = EMOJI_POOL
@@ -99,7 +100,44 @@ def save_used_users(users):
         log.warning("Не удалось сохранить %s: %s", USED_USERS_FILE, e)
 
 
+def load_used_images():
+    """История отправленных картинок: {"<user_id>": ["file1.png", ...]}."""
+    try:
+        with open(USED_IMAGES_FILE, encoding="utf-8") as f:
+            data = json.load(f)
+    except FileNotFoundError:
+        return {}
+    except (OSError, ValueError) as e:
+        log.warning("Не удалось прочитать %s: %s", USED_IMAGES_FILE, e)
+        return {}
+
+    if isinstance(data, dict):
+        return {
+            str(user_id): [str(name) for name in names]
+            for user_id, names in data.items()
+            if isinstance(names, list)
+        }
+
+    log.warning("Неизвестный формат %s, начинаю с пустой истории", USED_IMAGES_FILE)
+    return {}
+
+
+def save_used_images(users):
+    try:
+        with open(USED_IMAGES_FILE, "w", encoding="utf-8") as f:
+            json.dump(users, f, ensure_ascii=False, indent=2, sort_keys=True)
+    except OSError as e:
+        log.warning("Не удалось сохранить %s: %s", USED_IMAGES_FILE, e)
+
+
+def daily_limit_disabled():
+    """Временный флаг для теста: DISABLE_DAILY_LIMIT=1 снимает лимит «раз в сутки»."""
+    return os.getenv("DISABLE_DAILY_LIMIT", "").strip().lower() in ("1", "true", "yes", "on")
+
+
 def has_prediction_today(users, user_id):
+    if daily_limit_disabled():
+        return False
     return users.get(str(user_id)) == today_key()
 
 
@@ -108,20 +146,44 @@ def remember_prediction(users, user_id):
     save_used_users(users)
 
 
-def get_random_image(folder_path):
+def list_images(folder_path):
     valid_extensions = (".png", ".jpg", ".jpeg", ".gif", ".webp")
     if not os.path.isdir(folder_path):
         log.warning("Папка с картинками не найдена: %s", folder_path)
-        return None
-    all_images = [
+        return []
+    return [
         os.path.join(folder_path, name)
         for name in os.listdir(folder_path)
         if name.lower().endswith(valid_extensions)
     ]
+
+
+def pick_image_for_user(images_history, user_id, folder_path):
+    """Выбирает картинку, которую этот пользователь ещё не получал.
+
+    Когда картинки заканчиваются, история пользователя сбрасывается и круг
+    начинается заново, чтобы бот продолжал присылать предсказания.
+    """
+    all_images = list_images(folder_path)
     if not all_images:
         log.warning("В папке %s нет изображений", folder_path)
         return None
-    return random.choice(all_images)
+
+    sent = set(images_history.get(str(user_id), []))
+    available = [path for path in all_images if os.path.basename(path) not in sent]
+    if not available:
+        log.info("Пользователь %s получил все картинки — начинаю новый круг", user_id)
+        available = all_images
+
+    return random.choice(available)
+
+
+def remember_image(images_history, user_id, image_path):
+    name = os.path.basename(image_path)
+    sent = set(images_history.get(str(user_id), []))
+    sent.add(name)
+    images_history[str(user_id)] = sorted(sent)
+    save_used_images(images_history)
 
 
 load_dotenv()
@@ -140,6 +202,7 @@ if BOT_TOKEN == "ВАШ_ТОКЕН_БОТА" or len(BOT_TOKEN) < 20:
 
 BOT_API_URL = build_api_url(os.getenv("BOT_API_URL"))
 used_users = load_used_users()
+used_images = load_used_images()
 
 router = Router(name="oracle")
 
@@ -170,13 +233,14 @@ async def deliver_prediction(message: Message, user_id: str) -> None:
     emoji, prediction_text = unpack_prediction(random.choice(PREDICTIONS))
 
     caption = f"{emoji} {prediction_text}"
-    image_path = get_random_image(IMAGES_FOLDER)
+    image_path = pick_image_for_user(used_images, user_id, IMAGES_FOLDER)
 
     if image_path is None:
         await message.answer(caption)
     else:
         try:
             await message.answer_file(file=InputFile(image_path), caption=caption)
+            remember_image(used_images, user_id, image_path)
         except Exception as e:
             log.warning("Не удалось отправить файл %s: %s", image_path, e)
             await message.answer(caption)
